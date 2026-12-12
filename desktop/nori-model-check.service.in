@@ -1,0 +1,21 @@
+# Managed by PcCompanion/bin/install.
+[Unit]
+Description=Nori model availability check
+# An emergency stop also stops the checks.
+ConditionPathExists=!%h/.local/state/nori/STOPPED
+
+[Service]
+Type=oneshot
+# Deterministic script: no model inference, read-only catalog requests, a desktop warning if a
+# free model is gone. It never switches a model. Exit 1 means a model is gone, 2 means some
+# models cannot be verified read-only; 2 is not a failure of this unit.
+ExecStart=%h/.local/bin/nori check-models --notify
+SuccessExitStatus=2
+TimeoutStartSec=90
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/share/mise/command-wrappers/bin:%h/.local/share/mise/installs/opencode/latest/node_modules/.bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+LockPersonality=yes
+RestrictRealtime=yes

@@ -1,0 +1,6 @@
+.venv/
+build/
+__pycache__/
+*.pyc
+bin/build-ui
+/.voice-models/

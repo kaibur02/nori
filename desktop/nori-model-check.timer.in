@@ -1,0 +1,13 @@
+# Managed by PcCompanion/bin/install.
+[Unit]
+Description=Check Nori's models every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:00:00
+# Run once after login if a scheduled run was missed while the machine was off.
+Persistent=true
+RandomizedDelaySec=300
+Unit=nori-model-check.service
+
+[Install]
+WantedBy=timers.target

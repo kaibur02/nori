@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Usage: bin/install [--release DIR]
+# Default: the wrappers and nori.service run this working tree, as before.
+# --release DIR: run a release built by bin/package-release instead. DIR is the release root or the
+# `current` symlink next to the releases (not resolved, so flipping the symlink later swaps releases).
+SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+RUN_DIR="$SOURCE_DIR"
+RUN_PYTHON="$SOURCE_DIR/.venv/bin/python"
+RELEASE_MODE=0
+HOME_DIR="${HOME:?HOME must be set}"
+LOCAL_BIN="$HOME_DIR/.local/bin"
+UNIT_DIR="$HOME_DIR/.config/systemd/user"
+DESKTOP_DIR="$HOME_DIR/.local/share/applications"
+STATE_DIR="$HOME_DIR/.local/state/nori"
+UNIT_FILE="$UNIT_DIR/nori.service"
+BINDINGS="$HOME_DIR/.config/hypr/bindings.lua"
+NOW="$(date +%Y%m%d-%H%M%S-%N)"
+BACKUP_DIR="$STATE_DIR/install-backups/$NOW"
+MARKER_BEGIN='-- >>> nori managed keybindings >>>'
+MARKER_END='-- <<< nori managed keybindings <<<'
+
+fail() { printf 'Nori installer: %s\n' "$*" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release)
+      [ $# -ge 2 ] || fail "--release needs a release directory (for example ~/.local/share/nori/releases/current)"
+      [ -d "$2" ] || fail "Release directory does not exist: $2"
+      RUN_DIR="$(cd -- "$2" && pwd)"; RUN_PYTHON="$RUN_DIR/venv/bin/python"; RELEASE_MODE=1; shift 2 ;;
+    -h|--help) sed -n '/^# Usage/,/^# .current/p' "$0"; exit 0 ;;
+    *) fail "Unknown option: $1" ;;
+  esac
+done
+for cmd in qmake6 make systemctl hyprctl python3; do command -v "$cmd" >/dev/null || fail "Required command not found: $cmd"; done
+# Preflight (D-4): the venv python is a symlink to a uv-managed interpreter outside the tree or release.
+# If uv removed or upgraded it, nori.service would fail at the next login, so refuse here and say how to recover.
+if ! "$RUN_PYTHON" -c 'import sys' >/dev/null 2>&1; then
+  TARGET="$(readlink -f -- "$RUN_PYTHON" 2>/dev/null || true)"
+  if [ "$RELEASE_MODE" = 1 ]; then
+    RECOVERY="run: uv python install 3.12   (restores the interpreter dir the venv points to); if the release still does not run, rebuild it with $SOURCE_DIR/bin/package-release --force --set-current, then re-run this installer"
+  else
+    RECOVERY="run: uv python install 3.12   (restores the interpreter dir the venv points to); if it still does not run, recreate the project venv (uv venv --python 3.12 .venv, then install the pinned requirements)"
+  fi
+  fail "The interpreter does not run: $RUN_PYTHON -> ${TARGET:-missing}. The uv-managed Python it points to was probably removed or upgraded. Nothing was installed. To recover, $RECOVERY."
+fi
+[ -x "$RUN_PYTHON" ] || fail "Project interpreter is missing: $RUN_PYTHON"
+[ -f "$RUN_DIR/nori/cli.py" ] || fail "Nori CLI is missing: $RUN_DIR/nori/cli.py"
+if [ "$RELEASE_MODE" = 1 ]; then
+  [ -x "$RUN_DIR/bin/build-ui" ] || fail "Release has no compiled UI: $RUN_DIR/bin/build-ui"
+  [ -f "$RUN_DIR/VERSION" ] || fail "Not a release (no VERSION file): $RUN_DIR"
+fi
+[ -f "$SOURCE_DIR/desktop/nori.service.in" ] || fail "Service template is missing."
+for template in nori-model-check.service.in nori-model-check.timer.in; do
+  [ -f "$SOURCE_DIR/desktop/$template" ] || fail "Model check template is missing: $template"
+done
+
+# Check key ownership before making any deployment changes. An existing Nori
+# binding is allowed for idempotent reinstall; a conflicting unrelated bind is not.
+[ -f "$BINDINGS" ] || fail "Hyprland bindings file is missing: $BINDINGS"
+BUILD_DIR="$(mktemp -d)"
+cleanup() {
+  python3 - "$BUILD_DIR" <<'PY'
+from pathlib import Path
+import shutil, sys
+shutil.rmtree(Path(sys.argv[1]), ignore_errors=True)
+PY
+}
+trap cleanup EXIT
+hyprctl binds -j > "$BUILD_DIR/binds.json"
+python3 - "$BUILD_DIR/binds.json" "$BINDINGS" "$MARKER_BEGIN" "$MARKER_END" <<'PY'
+import json, sys
+from pathlib import Path
+binds = json.load(open(sys.argv[1], encoding="utf-8"))
+text = Path(sys.argv[2]).read_text(encoding="utf-8")
+begin, end = sys.argv[3:]
+if text.count(begin) != text.count(end) or text.count(begin) > 1:
+    raise SystemExit("Nori installer: malformed or duplicate managed keybinding markers.")
+owned = {
+    ("F9", 0): {"Hold to talk to Nori", "Release Nori push-to-talk",
+                "Tap or hold to talk to Nori", "Release Nori talk key"},
+    ("F9", 5): {"Emergency stop Nori"},
+}
+for bind in binds:
+    key = (bind.get("key"), bind.get("modmask"))
+    if key in owned and (begin not in text or bind.get("description") not in owned[key]):
+        raise SystemExit("Nori installer: F9 or Ctrl+Shift+F9 is already bound; bindings.lua was left untouched.")
+PY
+
+mkdir -p "$STATE_DIR" "$LOCAL_BIN" "$UNIT_DIR" "$DESKTOP_DIR" "$BACKUP_DIR"
+
+backup_if_needed() {
+  local path="$1"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    local rel="${path#/}"
+    mkdir -p "$BACKUP_DIR/$(dirname "$rel")"
+    cp -a -- "$path" "$BACKUP_DIR/$rel"
+  fi
+}
+
+install_managed() {
+  local source="$1" target="$2" mode="$3"
+  if [ -e "$target" ] && cmp -s -- "$source" "$target"; then return; fi
+  backup_if_needed "$target"
+  install -D -m "$mode" -- "$source" "$target"
+}
+
+render_template() {
+  local source="$1" target="$2"
+  python3 - "$source" "$target" "$RUN_DIR" "$HOME_DIR" <<'PY'
+from pathlib import Path
+import sys
+src, dst, project, home = map(Path, sys.argv[1:])
+text = src.read_text(encoding="utf-8")
+text = text.replace("@PROJECT_DIR@", str(project)).replace("@HOME@", str(home))
+dst.write_text(text, encoding="utf-8")
+PY
+}
+
+if [ "$RELEASE_MODE" = 1 ]; then
+  printf 'Using release %s; the working tree UI is not rebuilt.\n' "$(cat "$RUN_DIR/VERSION")"
+else
+  printf 'Building Nori UI with qmake6...\n'
+  (cd "$BUILD_DIR" && qmake6 "$SOURCE_DIR/desktop/desktop.pro" -o Makefile && make -j2)
+  install -D -m 755 "$BUILD_DIR/nori-companion" "$SOURCE_DIR/bin/build-ui"
+fi
+
+cat > "$BUILD_DIR/nori-wrapper" <<WRAPPER
+#!/usr/bin/env bash
+# Managed by PcCompanion/bin/install.
+set -euo pipefail
+cd -- '$RUN_DIR'
+exec '$RUN_PYTHON' -m nori.cli "\$@"
+WRAPPER
+install_managed "$BUILD_DIR/nori-wrapper" "$LOCAL_BIN/nori" 755
+
+cat > "$BUILD_DIR/nori-emergency" <<'EMERGENCY'
+#!/usr/bin/env bash
+# Managed by PcCompanion/bin/install.
+set -euo pipefail
+exec "$HOME/.local/bin/nori" emergency
+EMERGENCY
+install_managed "$BUILD_DIR/nori-emergency" "$LOCAL_BIN/nori-emergency" 755
+
+cat > "$BUILD_DIR/nori-press" <<'PRESS'
+#!/usr/bin/env bash
+# Managed by PcCompanion/bin/install.
+set -euo pipefail
+exec "$HOME/.local/bin/nori" press
+PRESS
+install_managed "$BUILD_DIR/nori-press" "$LOCAL_BIN/nori-press" 755
+
+cat > "$BUILD_DIR/nori-release" <<'RELEASE'
+#!/usr/bin/env bash
+# Managed by PcCompanion/bin/install.
+set -euo pipefail
+exec "$HOME/.local/bin/nori" release
+RELEASE
+install_managed "$BUILD_DIR/nori-release" "$LOCAL_BIN/nori-release" 755
+
+RENDERED="$BUILD_DIR/nori.service"
+render_template "$SOURCE_DIR/desktop/nori.service.in" "$RENDERED"
+install_managed "$RENDERED" "$UNIT_FILE" 600
+# Model availability watchdog: a oneshot service and the timer that runs it every 6 hours.
+render_template "$SOURCE_DIR/desktop/nori-model-check.service.in" "$BUILD_DIR/nori-model-check.service"
+install_managed "$BUILD_DIR/nori-model-check.service" "$UNIT_DIR/nori-model-check.service" 600
+render_template "$SOURCE_DIR/desktop/nori-model-check.timer.in" "$BUILD_DIR/nori-model-check.timer"
+install_managed "$BUILD_DIR/nori-model-check.timer" "$UNIT_DIR/nori-model-check.timer" 600
+render_template "$SOURCE_DIR/desktop/nori.desktop.in" "$BUILD_DIR/nori.desktop"
+install_managed "$BUILD_DIR/nori.desktop" "$DESKTOP_DIR/nori.desktop" 600
+render_template "$SOURCE_DIR/desktop/nori-relaunch.desktop.in" "$BUILD_DIR/nori-relaunch.desktop"
+install_managed "$BUILD_DIR/nori-relaunch.desktop" "$DESKTOP_DIR/nori-relaunch.desktop" 600
+
+render_template "$SOURCE_DIR/desktop/bindings.lua.in" "$BUILD_DIR/nori-bindings.lua"
+python3 - "$BINDINGS" "$BUILD_DIR/nori-bindings.lua" "$BUILD_DIR/bindings.next" "$MARKER_BEGIN" "$MARKER_END" <<'PY'
+from pathlib import Path
+import sys
+current, block, output = map(Path, sys.argv[1:4])
+begin, end = sys.argv[4:]
+text = current.read_text(encoding="utf-8")
+new_block = block.read_text(encoding="utf-8").strip()
+if begin in text:
+    start = text.index(begin)
+    finish = text.index(end, start) + len(end)
+    updated = text[:start] + new_block + text[finish:]
+else:
+    updated = text.rstrip() + "\n\n" + new_block + "\n"
+output.write_text(updated, encoding="utf-8")
+PY
+if ! cmp -s "$BINDINGS" "$BUILD_DIR/bindings.next"; then
+  backup_if_needed "$BINDINGS"
+  install -m 600 "$BUILD_DIR/bindings.next" "$BINDINGS"
+fi
+
+systemctl --user daemon-reload
+systemctl --user enable nori.service
+# Enabled, not started: it runs from the next login. Start it now with: systemctl --user start nori-model-check.timer
+systemctl --user enable nori-model-check.timer
+hyprctl reload
+CONFIG_ERRORS="$(hyprctl configerrors)"
+if [ -n "$CONFIG_ERRORS" ] && [ "$CONFIG_ERRORS" != "[]" ]; then
+  printf '%s\n' "$CONFIG_ERRORS" >&2
+  fail "Hyprland reported configuration errors. Fix them before starting Nori."
+fi
+
+# Add Nori to Service Tracker only when it is present. Fill missing fields and
+# preserve hand-authored purpose, impact, notes, and locations on upgrades.
+if command -v servicetracker >/dev/null; then
+  if TRACKER_ENTRY="$(servicetracker show systemd:user:nori.service --json 2>/dev/null)"; then
+    python3 - "$TRACKER_ENTRY" "$UNIT_FILE" "$STATE_DIR" <<'PY'
+import json, subprocess, sys
+entry = json.loads(sys.argv[1])
+unit, state = sys.argv[2:]
+args = ["servicetracker", "describe", "systemd:user:nori.service"]
+if not entry.get("purpose"):
+    args += ["--purpose", "Runs Nori’s local task supervisor and desktop overlay."]
+if not entry.get("impact"):
+    args += ["--impact", "Push-to-talk, the task panel, and background companion work stop until the service is relaunched."]
+if not entry.get("notes"):
+    args += ["--notes", "Emergency stop is latched in user state. Relaunch explicitly to clear it."]
+if not entry.get("title"):
+    args += ["--title", "Nori PC Companion"]
+if entry.get("stack") != "desktop":
+    args += ["--stack", "desktop"]
+paths = {loc.get("path") for loc in entry.get("locations", [])}
+if state not in paths:
+    args += ["--path", f"state={state}"]
+if len(args) > 3:
+    subprocess.run(args, check=True)
+    subprocess.run(["servicetracker", "show", "systemd:user:nori.service"], check=True)
+else:
+    subprocess.run(["servicetracker", "show", "systemd:user:nori.service"], check=True)
+PY
+  else
+    printf 'Service Tracker has not indexed nori.service yet; metadata will be added on the next installer run.\n'
+  fi
+fi
+
+# Describe the model check units the same way. They only exist for the tracker once systemd lists them.
+if command -v servicetracker >/dev/null; then
+  python3 - "$SOURCE_DIR" "$STATE_DIR" <<'PY'
+import json, subprocess, sys
+source, state = sys.argv[1:]
+common = {
+    "stack": "desktop", "exposure": "none", "tags": ["custom-chain", "nori", "model-check"],
+}
+notes = (
+    "Checks that every model Nori is configured to use is still available, without asking any model anything: "
+    "the active companion and specialist pair and the two web lookup models. OpenCode Go models must be listed "
+    "in the live catalog and still free chat (one read-only catalog request). Claude Code and Codex have no "
+    "read-only model list Nori can use with its subscription sign-in, so they are reported as unverifiable and "
+    "never marked unavailable. It never switches a model: a replacement needs an explicit choice with "
+    "nori model-pair PRESET ROLE MODEL, nori web-models TIER MODEL or the picker on Nori's card, and the choice "
+    "is checked again before it is saved. Exit status 0 = all ok, 1 = a model is gone or no longer free, "
+    "2 = nothing gone but some models cannot be verified (the unit treats 2 as success). Problems send a "
+    "desktop notification (notify-send) and, if Nori is running, a card. Nori runs the same check in-process "
+    "at every service start. Output: journalctl --user -u nori-model-check.service. Last result: "
+    "~/.local/state/nori/model-check.json (state; absent until the first run). The tracker's path roles have "
+    "no per-path notes, so: config = the unit templates desktop/nori-model-check.service.in and "
+    "desktop/nori-model-check.timer.in in the project; related_script = bin/install (installs and enables the "
+    "timer, but does not start it) and bin/uninstall (disables and removes it). Not run while the STOPPED latch "
+    "exists. Added 2026-11-26 (S6.10)."
+)
+entries = {
+    "systemd:user:nori-model-check.service": dict(
+        title="Nori model availability check",
+        purpose="Runs nori check-models once: confirms the models Nori is configured to use are still listed, and for OpenCode Go still free, using one read-only catalog request and no model inference.",
+        impact="If it cannot run, a free model that disappears or turns paid is only noticed at the next Nori start or when a call is refused. Calls to a model that is not verified free are refused either way, so nothing is charged.",
+        notes=notes),
+    "systemd:user:nori-model-check.timer": dict(
+        title="Nori model check timer",
+        purpose="Starts the Nori model availability check every 6 hours (00:00, 06:00, 12:00 and 18:00, plus one catch-up run after login if a run was missed).",
+        impact="Without it the models are only checked when Nori starts. Nothing else depends on it.",
+        notes="Calendar timer with Persistent=true and a 5 minute random delay. It only starts nori-model-check.service. " + notes),
+}
+for entry_id, fields in entries.items():
+    shown = subprocess.run(["servicetracker", "show", entry_id, "--json"], capture_output=True, text=True)
+    if shown.returncode != 0:
+        print(f"Service Tracker has not indexed {entry_id} yet; metadata will be added on the next installer run.")
+        continue
+    entry = json.loads(shown.stdout)
+    args = ["servicetracker", "describe", entry_id]
+    for name in ("title", "purpose", "impact", "notes"):
+        if not entry.get(name):
+            args += [f"--{name}", fields[name]]
+    if entry.get("stack") != common["stack"]:
+        args += ["--stack", common["stack"]]
+    if entry.get("exposure") != common["exposure"]:
+        args += ["--exposure", common["exposure"]]
+    if not entry.get("tags"):
+        for tag in common["tags"]:
+            args += ["--tag", tag]
+    known = {loc.get("path") for loc in entry.get("locations", [])}
+    wanted = [("config", f"{source}/desktop/nori-model-check.service.in"),
+              ("config", f"{source}/desktop/nori-model-check.timer.in"),
+              ("related_script", f"{source}/bin/install"), ("related_script", f"{source}/bin/uninstall")]
+    wanted = [f"{role}={path}" for role, path in wanted if path not in known]
+    if f"{state}/model-check.json" not in known:
+        wanted.append(f"state={state}/model-check.json?")
+    for value in wanted:
+        args += ["--path", value]
+    if len(args) > 3:
+        subprocess.run(args, check=True)
+        subprocess.run(["servicetracker", "review", entry_id], check=True)
+PY
+fi
+
+printf 'Nori deployment files installed. Emergency latch was not changed.\n'
+printf 'Review the user service with: systemctl --user status nori.service\n'
+printf 'The model check timer is enabled but not started. Start it with: systemctl --user start nori-model-check.timer\n'
+printf 'Backups: %s\n' "$BACKUP_DIR"

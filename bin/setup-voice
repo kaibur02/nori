@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+destination="${HOME}/.local/share/nori/models"
+stt_source="$root/.voice-models/stt"
+piper_source="$root/.voice-models/piper"
+
+"$root/bin/fetch-voice-models" --verify
+install -d -m 700 "${destination}/stt" "${destination}/piper"
+install -m 600 "${stt_source}/model.int8.onnx" "${destination}/stt/model.int8.onnx"
+install -m 600 "${stt_source}/tokens.txt" "${destination}/stt/tokens.txt"
+install -m 600 "${piper_source}/en_US-ryan-medium.onnx" "${destination}/piper/en_US-ryan-medium.onnx"
+install -m 600 "${piper_source}/en_US-ryan-medium.onnx.json" "${destination}/piper/en_US-ryan-medium.onnx.json"
+install -m 600 "${piper_source}/tokens.txt" "${destination}/piper/tokens.txt"
+cp -a "${piper_source}/espeak-ng-data" "${destination}/piper/"
+chmod -R go-rwx "${destination}"

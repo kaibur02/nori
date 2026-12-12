@@ -1,0 +1,4 @@
+# Local speech runtime used by nori.voice.
+numpy
+piper-tts==1.8.0
+sherpa-onnx==2.0.3

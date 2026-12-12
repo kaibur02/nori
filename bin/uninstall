@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HOME_DIR="${HOME:?HOME must be set}"
+LOCAL_BIN="$HOME_DIR/.local/bin"
+UNIT_FILE="$HOME_DIR/.config/systemd/user/nori.service"
+DESKTOP_DIR="$HOME_DIR/.local/share/applications"
+BINDINGS="$HOME_DIR/.config/hypr/bindings.lua"
+MARKER_BEGIN='-- >>> nori managed keybindings >>>'
+MARKER_END='-- <<< nori managed keybindings <<<'
+
+fail() { printf 'Nori uninstaller: %s\n' "$*" >&2; exit 1; }
+command -v systemctl >/dev/null || fail 'systemctl is required.'
+
+printf 'Stopping and disabling only nori.service and its model check timer...\n'
+systemctl --user disable --now nori-model-check.timer 2>/dev/null || true
+systemctl --user disable --now nori.service 2>/dev/null || true
+
+if [ -f "$BINDINGS" ]; then
+  TMP="$(mktemp)"
+  python3 - "$BINDINGS" "$TMP" "$MARKER_BEGIN" "$MARKER_END" <<'PY'
+from pathlib import Path
+import sys
+source, target = map(Path, sys.argv[1:3])
+begin, end = sys.argv[3:]
+text = source.read_text(encoding="utf-8")
+if text.count(begin) != text.count(end) or text.count(begin) > 1:
+    raise SystemExit("Nori uninstaller: managed keybinding markers are malformed; nothing was removed.")
+if begin in text:
+    start = text.index(begin)
+    finish = text.index(end, start) + len(end)
+    text = text[:start] + text[finish:]
+target.write_text(text, encoding="utf-8")
+PY
+  if ! cmp -s "$BINDINGS" "$TMP"; then
+    BACKUP="$HOME_DIR/.local/state/nori/uninstall-backups/$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$BACKUP"
+    cp -a "$BINDINGS" "$BACKUP/bindings.lua"
+    install -m "$(stat -c %a "$BINDINGS")" "$TMP" "$BINDINGS"
+  fi
+  python3 - "$TMP" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).unlink(missing_ok=True)
+PY
+fi
+
+# Remove only deployment files carrying this installer's marker.
+for target in "$LOCAL_BIN/nori" "$LOCAL_BIN/nori-emergency" "$LOCAL_BIN/nori-press" "$LOCAL_BIN/nori-release"; do
+  if [ -f "$target" ] && grep -Fq '# Managed by PcCompanion/bin/install.' "$target"; then
+    python3 - "$target" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).unlink(missing_ok=True)
+PY
+  fi
+done
+if [ -f "$UNIT_FILE" ] && grep -Fq '# Managed by PcCompanion/bin/install.' "$UNIT_FILE"; then
+  python3 - "$UNIT_FILE" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).unlink(missing_ok=True)
+PY
+fi
+for target in "$HOME_DIR/.config/systemd/user/nori-model-check.service" "$HOME_DIR/.config/systemd/user/nori-model-check.timer"; do
+  if [ -f "$target" ] && grep -Fq '# Managed by PcCompanion/bin/install.' "$target"; then
+    python3 - "$target" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).unlink(missing_ok=True)
+PY
+  fi
+done
+for target in "$DESKTOP_DIR/nori.desktop" "$DESKTOP_DIR/nori-relaunch.desktop"; do
+  if [ -f "$target" ] && grep -Fq 'X-Nori-Managed=true' "$target"; then
+    python3 - "$target" <<'PY'
+from pathlib import Path
+import sys
+Path(sys.argv[1]).unlink(missing_ok=True)
+PY
+  fi
+done
+
+systemctl --user daemon-reload
+printf 'Removed Nori deployment files and only the managed Hyprland block.\n'
+printf 'Nori state and emergency latch were preserved under ~/.local/state/nori.\n'
+printf 'Service Tracker descriptions and unrelated custom notes were preserved.\n'

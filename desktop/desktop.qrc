@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="qml/Main.qml">Main.qml</file>
+    <file alias="artwork/nori-poses.png">../artwork/nori-poses.png</file>
+  </qresource>
+</RCC>

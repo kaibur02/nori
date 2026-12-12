@@ -1,0 +1,10 @@
+[Desktop Entry]
+X-Nori-Managed=true
+Type=Application
+Name=Nori PC Companion
+Comment=Open Nori’s task panel
+Exec=@HOME@/.local/bin/nori panel
+Icon=utilities-terminal
+Terminal=false
+Categories=Utility;System;
+StartupNotify=false

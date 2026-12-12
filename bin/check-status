@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Check that the installed Nori release can still start.
+
+Read-only. Exits 1 and lists every problem it finds.
+
+A release's virtual environment points at a uv-managed Python. If that interpreter is removed or upgraded,
+nori.service fails at the next login. This probe catches it early. It is skipped when no release is installed.
+"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+problems = []
+
+release_link = Path(os.environ.get("NORI_RELEASE_CURRENT",
+                                   Path.home() / ".local/share/nori/releases/current"))
+release_python = release_link / "venv/bin/python"
+if release_link.exists() or release_link.is_symlink():
+    try:
+        ran = subprocess.run([str(release_python), "-c", "import sys"], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ran = False
+    if not ran:
+        target = os.readlink(release_python) if release_python.is_symlink() else "missing"
+        problems.append(
+            f"Installed release interpreter does not run: {release_python} -> {target}. The uv-managed Python was "
+            f"probably removed or upgraded, so nori.service will fail at login. Recover with: "
+            f"uv python install 3.12; if it still does not run, bin/package-release --force --set-current "
+            f"(rebuilds in place) and bin/install --release {release_link}")
+    status = "installed release OK"
+else:
+    status = "no installed release"
+
+if problems:
+    print(f"check-status: {len(problems)} problem(s)")
+    for p in problems:
+        print(f"  - {p}")
+    sys.exit(1)
+print(f"check-status: OK ({status})")

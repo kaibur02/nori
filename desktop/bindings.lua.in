@@ -1,0 +1,6 @@
+-- >>> nori managed keybindings >>>
+-- Managed by PcCompanion/bin/install; bin/uninstall removes only this block.
+-- bind_hold matches plain F9 on press and only forwards a release after its own press.
+o.bind_hold("F9", "Tap or hold to talk to Nori", "@HOME@/.local/bin/nori-press", "Release Nori talk key", "@HOME@/.local/bin/nori-release")
+o.bind("CTRL + SHIFT + F9", "Emergency stop Nori", "@HOME@/.local/bin/nori-emergency")
+-- <<< nori managed keybindings <<<

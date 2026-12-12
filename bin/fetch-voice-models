@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cache="$root/.voice-models"
+upstream="https://github.com/k2-fsa/sherpa-onnx/releases/download"
+stt="sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8"
+piper="vits-piper-en_US-ryan-medium"
+
+# SHA-256 of the sorted per-file SHA-256 listing, relative to each component.
+stt_files="979afadd8d2fa005478288f2e000e676fb9f6119eb51c755a0be05c00a99a42c"
+piper_files="e16afda6ddd5c49341e81e74bce6b967c3b0b79897dbefdb4986de89e9094353"
+
+verified() {
+  local listing_hash
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  listing_hash="$(cd -- "$1" && sha256_files)" || return 1
+  [[ "${listing_hash%% *}" == "$2" ]]
+}
+
+sha256_files() {
+  local special
+  special="$(find . ! -type d ! -type f -print -quit)" || return 1
+  [[ -z "$special" ]] || return 1
+  find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum | sha256sum
+}
+
+case "${1-}" in
+  '') ;;
+  --verify) ;;
+  *) echo "Usage: bin/fetch-voice-models [--verify]" >&2; exit 2 ;;
+esac
+[[ "$#" -le 1 ]] || { echo "Usage: bin/fetch-voice-models [--verify]" >&2; exit 2; }
+if [[ "$#" -eq 0 ]]; then
+  mkdir -p -- "$cache"
+fi
+if [[ ! -d "$cache" ]]; then
+  echo "Voice model cache is missing. Run bin/fetch-voice-models." >&2
+  exit 1
+fi
+exec 9>"$cache/.lock"
+flock 9
+
+if verified "$cache/stt" "$stt_files" 2>/dev/null &&
+   verified "$cache/piper" "$piper_files" 2>/dev/null; then
+  echo "Voice models verified in $cache."
+  exit 0
+fi
+if [[ "${1-}" == --verify ]]; then
+  echo "Voice model cache is incomplete or has a checksum mismatch. Run bin/fetch-voice-models." >&2
+  exit 1
+fi
+
+scratch="$(mktemp -d "$cache/.fetch.XXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+
+fetch() {
+  local component="$1" archive_path="$2" archive_hash="$3" files_hash="$4" source="$5"
+  shift 5
+  if verified "$cache/$component" "$files_hash" 2>/dev/null; then
+    return
+  fi
+  local archive="$scratch/$component.tar.bz2"
+  echo "Downloading $component voice assets..."
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 300 --output "$archive" "$upstream/$archive_path"
+  sha256sum --check --status <<< "$archive_hash  $archive" || {
+    echo "Archive SHA-256 mismatch for $component." >&2
+    return 1
+  }
+  tar -xjf "$archive" -C "$scratch" -- "$@"
+  verified "$scratch/$source" "$files_hash" || {
+    echo "Extracted file SHA-256 mismatch for $component." >&2
+    return 1
+  }
+  if [[ -e "$cache/$component" || -L "$cache/$component" ]]; then
+    mv -T -- "$cache/$component" "$scratch/old-$component"
+  fi
+  mv -T -- "$scratch/$source" "$cache/$component"
+}
+
+fetch stt "asr-models/$stt.tar.bz2" \
+  "17f945007b52ccd8b7200ffc7c5652e9e8e961dfdf479cefcabd06cf5703630b" "$stt_files" "$stt" \
+  "./$stt/model.int8.onnx" "./$stt/tokens.txt"
+fetch piper "tts-models/$piper.tar.bz2" \
+  "c546af78b6395b4e7c4ce1ed899438b64426a362f5d4ec5fecd090ded9ad7505" "$piper_files" "$piper" \
+  "$piper/en_US-ryan-medium.onnx" "$piper/en_US-ryan-medium.onnx.json" "$piper/tokens.txt" "$piper/espeak-ng-data"
+echo "Voice models verified in $cache."

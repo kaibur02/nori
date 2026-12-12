@@ -1,0 +1,31 @@
+# Managed by PcCompanion/bin/install.
+[Unit]
+Description=Nori PC Companion
+# UWSM imports WAYLAND_DISPLAY into systemd's environment during this job.
+After=graphical-session-pre.target wayland-session-waitenv.service
+PartOf=graphical-session.target
+ConditionPathExists=!%h/.local/state/nori/STOPPED
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/nori serve
+WorkingDirectory=@PROJECT_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=NORI_REQUIRE_WAYLAND=1
+Environment=PATH=%h/.local/share/mise/command-wrappers/bin:%h/.local/share/mise/installs/opencode/latest/node_modules/.bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+# systemd's SUID/SGID filter blocks openat2, which Bubblewrap uses for bind sources.
+RestrictSUIDSGID=no
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=graphical-session.target

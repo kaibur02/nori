@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Build a versioned, self-contained Nori release that nori.service can run instead of the working tree.
+#
+#   bin/package-release [--dest DIR] [--set-current] [--force]
+#                       [--ui-binary FILE] [--requirements FILE] [--no-venv]
+#
+# Layout of <dest>/<version>/ (the release root, which is also what nori.cli treats as ROOT):
+#   nori/*.py        the code (no tests, no caches)
+#   bin/build-ui     the compiled Qt overlay, built here from desktop/
+#   venv/            a private virtualenv with the pinned dependencies of the project .venv
+#   requirements.lock, VERSION, MANIFEST.json (commit, dirty flag, build time, file hashes)
+# Voice models stay in ~/.local/share/nori/models, which is state shared by every release.
+#
+# Re-running with the same commit is idempotent (see "Re-running is safe" below); --force rebuilds anyway.
+# This script never touches bin/build-ui in the working tree, ~/.local/bin, ~/.config/systemd or the
+# running service. <dest>/current is only changed when --set-current is given.
+set -euo pipefail
+
+SOURCE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+DEST="${HOME:?HOME must be set}/.local/share/nori/releases"
+SET_CURRENT=0 FORCE=0 UI_BINARY="" REQUIREMENTS="" NO_VENV=0
+
+fail() { printf 'Nori packager: %s\n' "$*" >&2; exit 1; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dest) [ $# -ge 2 ] || fail "--dest needs a directory"; DEST="$2"; shift 2 ;;
+    --set-current) SET_CURRENT=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --ui-binary) [ $# -ge 2 ] || fail "--ui-binary needs a file"; UI_BINARY="$2"; shift 2 ;;
+    --requirements) [ $# -ge 2 ] || fail "--requirements needs a file"; REQUIREMENTS="$2"; shift 2 ;;
+    --no-venv) NO_VENV=1; shift ;;
+    -h|--help) sed -n 2,16p "$0"; exit 0 ;;
+    *) fail "Unknown option: $1" ;;
+  esac
+done
+
+[ -f "$SOURCE_DIR/nori/cli.py" ] || fail "Nori CLI is missing: $SOURCE_DIR/nori/cli.py"
+DEST="$(realpath -m -- "$DEST")"
+case "$DEST/" in "$SOURCE_DIR"/*) fail "Destination must be outside the working tree." ;; esac
+mkdir -p "$DEST"
+
+# Version: short commit, plus a content hash of the code when the tree differs from that commit.
+COMMIT="$(git -C "$SOURCE_DIR" rev-parse --short HEAD 2>/dev/null || echo nogit)"
+DIRTY=0
+if [ "$COMMIT" != nogit ] && [ -n "$(git -C "$SOURCE_DIR" status --porcelain -- nori desktop requirements-voice.txt 2>/dev/null)" ]; then DIRTY=1; fi
+CODE_HASH="$(cd "$SOURCE_DIR" && find nori -name '*.py' -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-8)"
+VERSION="$COMMIT"
+[ "$DIRTY" = 1 ] && VERSION="$COMMIT-dirty-$CODE_HASH"
+[ "$COMMIT" = nogit ] && VERSION="nogit-$CODE_HASH"
+RELEASE="$DEST/$VERSION"
+OLD="$DEST/.old-$VERSION.$$"
+
+finish() {  # $1 = what happened to the release; only here is `current` ever changed
+  printf '%s %s\n' "$1" "$RELEASE"
+  if [ "$SET_CURRENT" = 1 ]; then
+    ln -sfn -- "$VERSION" "$DEST/current.new" && mv -T -- "$DEST/current.new" "$DEST/current"
+    printf 'current -> %s\n' "$VERSION"
+  else
+    printf 'current was not changed. To make it current: ln -sfn %s %s/current\n' "$VERSION" "$DEST"
+  fi
+}
+
+# Re-running is safe. A complete, clean release of this exact commit is reused as it is. Anything else
+# at that path (incomplete, hash mismatch, dead interpreter, a dirty build, or --force) is rebuilt in a
+# scratch directory and swapped in with renames, so the path never holds a half-built release.
+if [ -e "$RELEASE" ] || [ -L "$RELEASE" ]; then
+  if [ "$FORCE" = 1 ]; then
+    printf 'Rebuilding existing release (--force): %s\n' "$RELEASE"
+  elif [ "$DIRTY" = 1 ]; then
+    printf 'Rebuilding existing dirty release (the working tree changed since it was built, or cannot be proven the same): %s\n' "$RELEASE"
+  elif PROBLEM="$(python3 - "$RELEASE" "$VERSION" "$COMMIT" "$NO_VENV" <<'PY'
+import hashlib, json, os, subprocess, sys
+from pathlib import Path
+release, version, commit, no_venv = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+def problem(text):
+    print(text)
+    sys.exit(1)
+try:
+    manifest = json.loads((release / "MANIFEST.json").read_text(encoding="utf-8"))
+except (OSError, ValueError) as error:
+    problem(f"MANIFEST.json unreadable ({error})")
+if manifest.get("version") != version or manifest.get("commit") != commit or manifest.get("dirty") is not False:
+    problem("MANIFEST.json describes a different or dirty build")
+version_file = release / "VERSION"
+if not version_file.is_file() or version_file.read_text(encoding="utf-8").strip() != version:
+    problem("VERSION file missing or different")
+shipped = {str(p.relative_to(release)) for p in release.rglob("*")
+           if p.is_file() and p.relative_to(release).parts[0] != "venv" and p.name != "MANIFEST.json"}
+if shipped != set(manifest.get("files", {})):
+    problem("shipped files differ from the manifest")
+for rel, digest in manifest["files"].items():
+    if hashlib.sha256((release / rel).read_bytes()).hexdigest() != digest:
+        problem(f"{rel} does not match its manifest hash")
+if not os.access(release / "bin/build-ui", os.X_OK):
+    problem("bin/build-ui is missing or not executable")
+if not no_venv:
+    py = release / "venv/bin/python"
+    if not (release / "requirements.lock").is_file():
+        problem("requirements.lock is missing")
+    run = subprocess.run([str(py), "-c", "import sys"], capture_output=True, timeout=30) if py.exists() else None
+    if run is None or run.returncode != 0:
+        problem(f"venv interpreter does not run ({py} -> {os.readlink(py) if py.is_symlink() else 'missing'})")
+PY
+  )"; then
+    REUSE=1
+  else
+    printf 'Rebuilding existing release, it is not usable: %s (%s)\n' "$PROBLEM" "$RELEASE"
+  fi
+fi
+if [ "${REUSE:-0}" = 1 ]; then finish "Reused complete release"; exit 0; fi
+
+BUILD_DIR="$(mktemp -d)"
+STAGE="$DEST/.build-$VERSION.$$"
+cleanup() {
+  python3 - "$BUILD_DIR" "$STAGE" "$OLD" <<'PY'
+from pathlib import Path
+import shutil, sys
+for item in sys.argv[1:]:
+    shutil.rmtree(Path(item), ignore_errors=True)
+PY
+}
+trap cleanup EXIT
+mkdir -p "$STAGE/bin"
+
+# Code. Only the package itself: no tests, no .git, no caches, no desktop sources.
+(cd "$SOURCE_DIR" && find nori -name '*.py' -type f -print0 | xargs -0 -I{} install -D -m 644 {} "$STAGE/{}")
+
+# Compiled UI. Built in a scratch directory, never into the working tree's bin/build-ui.
+if [ -n "$UI_BINARY" ]; then
+  [ -x "$UI_BINARY" ] || fail "UI binary is not executable: $UI_BINARY"
+  install -m 755 "$UI_BINARY" "$STAGE/bin/build-ui"
+else
+  for cmd in qmake6 make; do command -v "$cmd" >/dev/null || fail "Required command not found: $cmd"; done
+  printf 'Building Nori UI with qmake6...\n'
+  (cd "$BUILD_DIR" && qmake6 "$SOURCE_DIR/desktop/desktop.pro" -o Makefile && make -j2)
+  install -m 755 "$BUILD_DIR/nori-companion" "$STAGE/bin/build-ui"
+fi
+
+# Dependencies: the exact versions the project .venv runs, in a private venv.
+if [ "$NO_VENV" = 0 ]; then
+  command -v uv >/dev/null || fail "Required command not found: uv"
+  LOCK="$BUILD_DIR/requirements.lock"
+  if [ -n "$REQUIREMENTS" ]; then cp -- "$REQUIREMENTS" "$LOCK"
+  else
+    [ -x "$SOURCE_DIR/.venv/bin/python" ] || fail "Project interpreter is missing: $SOURCE_DIR/.venv/bin/python"
+    uv pip freeze --python "$SOURCE_DIR/.venv/bin/python" > "$LOCK"
+  fi
+  BASE_PYTHON="$("$SOURCE_DIR/.venv/bin/python" -c 'import sys; print(sys._base_executable)')"
+  uv venv --quiet --relocatable --python "$BASE_PYTHON" "$STAGE/venv"
+  if [ -s "$LOCK" ]; then uv pip install --quiet --offline --python "$STAGE/venv/bin/python" -r "$LOCK" \
+    || fail "Offline install failed. Dependencies must be in the uv cache; no network fallback was attempted."; fi
+  install -m 644 "$LOCK" "$STAGE/requirements.lock"
+fi
+
+printf '%s\n' "$VERSION" > "$STAGE/VERSION"
+find "$STAGE" -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+# Manifest of the shipped code, UI and lock (the venv is described by requirements.lock).
+python3 - "$STAGE" "$VERSION" "$COMMIT" "$DIRTY" "$SOURCE_DIR" <<'PY'
+import hashlib, json, sys, time
+from pathlib import Path
+stage, version, commit, dirty, source = Path(sys.argv[1]), *sys.argv[2:4], sys.argv[4] == "1", sys.argv[5]
+files = {}
+for path in sorted(stage.rglob("*")):
+    rel = path.relative_to(stage)
+    if rel.parts[0] == "venv" or not path.is_file() or rel.name == "MANIFEST.json":
+        continue
+    files[str(rel)] = hashlib.sha256(path.read_bytes()).hexdigest()
+(stage / "MANIFEST.json").write_text(json.dumps({
+    "version": version, "commit": commit, "dirty": dirty, "source": source,
+    "built": time.strftime("%Y-%m-%d %H:%M:%S %z"), "files": files}, indent=2) + "\n", encoding="utf-8")
+PY
+
+# Self-check from inside the release, as the wrapper will run it: the code must come from the release.
+(cd "$STAGE" && env -u PYTHONPATH XDG_STATE_HOME="$BUILD_DIR/state" XDG_RUNTIME_DIR="$BUILD_DIR/run" \
+  "$( [ "$NO_VENV" = 0 ] && echo "$STAGE/venv/bin/python" || echo python3 )" -B -c \
+  'import nori.cli, pathlib, sys; assert pathlib.Path(nori.cli.ROOT) == pathlib.Path(sys.argv[1]).resolve(), nori.cli.ROOT' "$STAGE") \
+  || fail "Release self-check failed: nori.cli did not resolve ROOT to the release."
+
+if [ -e "$RELEASE" ] || [ -L "$RELEASE" ]; then
+  mv -T -- "$RELEASE" "$OLD"
+  if ! mv -T -- "$STAGE" "$RELEASE"; then mv -T -- "$OLD" "$RELEASE"; fail "Could not install the rebuilt release; the previous one was restored."; fi
+else
+  mv -T -- "$STAGE" "$RELEASE"
+fi
+finish "Built release"

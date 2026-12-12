@@ -1,0 +1,10 @@
+[Desktop Entry]
+X-Nori-Managed=true
+Type=Application
+Name=Relaunch Nori PC Companion
+Comment=Clear the emergency stop latch and restart Nori
+Exec=@HOME@/.local/bin/nori relaunch
+Icon=system-reboot
+Terminal=false
+Categories=Utility;System;
+StartupNotify=false
